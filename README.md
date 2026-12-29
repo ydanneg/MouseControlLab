@@ -1,6 +1,12 @@
 # Mouse Control Lab
 
-Kotlin/JVM + Compose Desktop (JDK 21). Initial educational USB HID test-bench prototype. No hardware is required for Simulator mode; it never moves the system mouse. The real-device mode is deliberately limited to firmware probing and a single explicit movement after the user connects a port and clicks the test button. It is not designed for application-specific automation or evasion.
+Mouse Control Lab is a Kotlin/JVM and Compose Desktop (JDK 21) test bench for defensive input analysis. It generates controlled motion traces and measures cursor behavior in three modes:
+
+| Mode | Motion | Equipment |
+| --- | --- | --- |
+| Simulator | Virtual cursor inside the app | None |
+| Software | Windows system cursor via JNA and `SendInput` | None |
+| Hardware | Bounded relative motion over a serial port | MAKCU V3 |
 
 ## Run locally
 
@@ -21,26 +27,32 @@ gradle wrapper --gradle-version 8.12.1
 
 The wrapper binary is intentionally not bundled: this environment did not contain Gradle or a wrapper JAR.
 
-## Simulator walkthrough
+## Run a motion test
 
-1. Simulator is selected on launch. Enable the switch.
-2. Select a profile and edit X, Y, and interval.
-3. Run a one-second test to see a finite trajectory.
-4. Save profiles to JSON in the user configuration directory.
-5. On Windows, Ctrl+Alt+F8 toggles simulator armed status, F9/F10 adjust Y, F11 selects the next profile, F12 stops. A hotkey only updates application state and will not produce a hardware command.
-6. On Linux/macOS, use the app controls (global hotkeys are Windows-only).
+1. Select a mode. Simulator is selected on launch. For Hardware, connect and probe the device before arming.
+2. Select a profile, edit X, Y, and interval, and turn on the switch to arm the test. Profiles are shared across modes and can be saved to JSON in the user configuration directory.
+3. Click **Run 1-second test** in Simulator or Software. For Hardware, click **Send one test movement**. Hardware sends one movement after the configured delay and caps each axis at 10 units in either direction.
+4. On Windows, Ctrl+Alt+F8 toggles armed status, F9/F10 adjust Y, F11 selects the next profile, and F12 stops. Movement starts from the test button. On Linux/macOS, use the app controls.
+
+All three modes share X, Y, and interval variation controls. X and Y default to ±2 per step, and interval variation defaults to 0 ms. Set a variation to zero to use the base value within the mode's limits. Intervals stay within 10–500 ms. Simulator and Software stop planning steps that would fall outside the one-second window. Hardware uses one sampled interval as the delay before its single step.
+
+In Simulator, switch from **Path** to **Timeline** to see cumulative X and Y against elapsed time and the measured gaps between samples. These gaps include scheduling delays. The first gap is measured from the start of the test to the first step.
+
+Software **Path** plots the requested relative motion. **Timeline** samples the real Windows cursor about every 10 ms during the test and plots displacement from the starting screen position. This captures physical mouse movement too, and movement between samples may be missed. Actual cursor travel depends on Windows pointer settings, and Windows restricts input injection into processes with higher integrity levels. See [GetCursorPos](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getcursorpos), [SendInput](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput), and [MOUSEINPUT](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-mouseinput).
 
 ## Architecture
+
+See the [project knowledge base](docs/knowledge-base.md) for how to interpret motion traces and timing measurements.
 
 - `core`: model, validation, profile persistence, finite-run calculation.
 - `makcu`: transport interface implementation, deterministic simulator, limited serial bench adapter, serial command encoding.
 - `hotkeys`: Windows JNA global hotkeys and dedicated message loop.
-- `app`: Compose Desktop UI and test trajectory.
+- `app`: Compose Desktop UI, test trajectory, and Windows `SendInput` transport.
 
 ## Later: real hardware
 
 - Connect device and physically attached mouse in a controlled desktop test environment.
-- Check the COM port, firmware version, and supported baud rate. Select MAKCU USB, enter port, select baud, and click Connect & probe.
+- Check the COM port, firmware version, and supported baud rate. Select Hardware (MAKCU), enter the port, select the baud rate, and click Connect & probe.
 - The prototype expects the v3-style ASCII command protocol and prompt framing. Verify on the physical firmware before relying on it; later MAKCU firmware may differ.
 - Hardware testing is limited to one bounded relative movement on explicit click, no continuous automatic hardware movement.
 - Close other programs holding the COM port. No firmware changes, device identity changes, or driver installation are implemented.

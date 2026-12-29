@@ -11,6 +11,7 @@ dependencies {
     implementation(project(":hotkeys"))
     implementation(compose.desktop.currentOs)
     implementation(compose.material3)
+    implementation("net.java.dev.jna:jna-platform:5.17.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-swing:1.10.2")
 }
 compose.desktop {

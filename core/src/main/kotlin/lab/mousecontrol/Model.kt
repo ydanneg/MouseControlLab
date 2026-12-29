@@ -1,8 +1,6 @@
 package lab.mousecontrol
 
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
 import java.nio.file.Files
 import java.nio.file.Path
@@ -41,7 +39,7 @@ data class MotionPoint(val x: Long = 0, val y: Long = 0) {
     fun movedBy(delta: MotionDelta) = MotionPoint(x + delta.x, y + delta.y)
 }
 
-/** A session supplies either a software-only device or a physical test bench. */
+/** A session accepts relative motion commands for the selected mode. */
 interface MotionTransport {
     suspend fun connect(): String
     suspend fun move(delta: MotionDelta)

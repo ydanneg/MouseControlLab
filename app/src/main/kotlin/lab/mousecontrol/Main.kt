@@ -21,8 +21,9 @@ import androidx.compose.ui.window.rememberWindowState
 import kotlinx.coroutines.*
 import java.nio.file.Path
 import javax.swing.SwingUtilities
-import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlin.random.Random
+import kotlin.time.TimeSource
 
 fun main() = application {
     Window(
@@ -43,6 +44,46 @@ fun main() = application {
     }
 }
 
+private enum class MotionMode(val label: String, val description: String) {
+    Simulator("Simulator", "Move the virtual cursor inside the app."),
+    Software("Software", "Move the Windows cursor with SendInput. Timeline shows measured cursor motion."),
+    Hardware("Hardware (MAKCU)", "Send one movement to the connected MAKCU after the test interval."),
+}
+
+private data class TimedMotionStep(val delta: MotionDelta, val delayMs: Int)
+
+private fun planMotionSteps(
+    mode: MotionMode,
+    profile: MotionProfile,
+    xVariation: Int,
+    yVariation: Int,
+    intervalVariationMs: Int,
+): List<TimedMotionStep> {
+    fun vary(base: Int, variation: Int, limits: IntRange): Int {
+        val boundedBase = base.coerceIn(limits)
+        return Random.nextInt(
+            maxOf(limits.first, boundedBase - variation),
+            minOf(limits.last, boundedBase + variation) + 1,
+        )
+    }
+
+    val axisLimits = if (mode == MotionMode.Hardware) -10..10 else -50..50
+    return buildList {
+        var remainingMs = 1000
+        while (remainingMs >= 10) {
+            val intervalMs = vary(profile.intervalMs, intervalVariationMs, 10..500)
+            if (intervalMs > remainingMs) break
+            val delta = MotionDelta(
+                vary(profile.x, xVariation, axisLimits),
+                vary(profile.y, yVariation, axisLimits),
+            )
+            add(TimedMotionStep(delta, intervalMs))
+            if (mode == MotionMode.Hardware) break
+            remainingMs -= intervalMs
+        }
+    }
+}
+
 @Composable
 private fun LabScreen() {
     val scope = rememberCoroutineScope()
@@ -50,12 +91,11 @@ private fun LabScreen() {
         val root = System.getenv("LOCALAPPDATA") ?: System.getProperty("user.home")
         ProfileStore(Path.of(root, "MouseControlLab", "profiles.json"))
     }
-    val simulator = remember { SimulatorTransport() }
     var profiles by remember { mutableStateOf(store.load()) }
     var selected by remember { mutableIntStateOf(0) }
     val profile = profiles[selected]
     var armed by remember { mutableStateOf(false) }
-    var hardwareMode by remember { mutableStateOf(false) }
+    var mode by remember { mutableStateOf(MotionMode.Simulator) }
     var status by remember { mutableStateOf("Simulator ready") }
     var hotkeyStatus by remember { mutableStateOf("Starting hotkeys…") }
     var serialTransport by remember { mutableStateOf<SerialMakcuTransport?>(null) }
@@ -64,8 +104,24 @@ private fun LabScreen() {
     var serialBusy by remember { mutableStateOf(false) }
     var runJob by remember { mutableStateOf<Job?>(null) }
     val points = remember { mutableStateListOf(MotionPoint()) }
+    val timelineSamples = remember { mutableStateListOf<TimelineSample>() }
+    var showTimeline by remember { mutableStateOf(false) }
+    var plannedPoints by remember { mutableStateOf(emptyList<MotionPoint>()) }
+    var xVariation by remember { mutableIntStateOf(2) }
+    var yVariation by remember { mutableIntStateOf(2) }
+    var intervalVariationMs by remember { mutableIntStateOf(0) }
     var lastCommand by remember { mutableStateOf("—") }
     var connected by remember { mutableStateOf(false) }
+    val hardwareMode = mode == MotionMode.Hardware
+    val canArm = !serialBusy && (connected || !hardwareMode)
+
+    fun resetTrajectory() {
+        points.clear()
+        points.add(MotionPoint())
+        timelineSamples.clear()
+        plannedPoints = emptyList()
+        lastCommand = "—"
+    }
 
     fun editProfile(new: MotionProfile) {
         profiles = profiles.toMutableList().also { it[selected] = new }
@@ -74,23 +130,25 @@ private fun LabScreen() {
     fun stop() {
         armed = false
         runJob?.cancel()
-        runJob = null
         status = "Stopped"
+    }
+
+    fun arm() {
+        if (mode == MotionMode.Hardware && (serialBusy || serialTransport == null)) return
+        if (runJob != null) return
+        armed = true
+        status = "${mode.label} armed"
     }
 
     val action: (HotkeyAction) -> Unit = { key ->
         when (key) {
             HotkeyAction.TOGGLE -> {
-                if (hardwareMode) {
-                    status = "Hardware mode: use the explicit test button."
-                } else if (armed) stop()
-                else { armed = true; status = "Simulator armed" }
+                if (armed) stop() else arm()
             }
             HotkeyAction.DOWN -> editProfile(profiles[selected].adjustedY(-1))
             HotkeyAction.UP -> editProfile(profiles[selected].adjustedY(1))
             HotkeyAction.NEXT -> {
                 runJob?.cancel()
-                runJob = null
                 selected = (selected + 1) % profiles.size
                 status = "Profile: ${profiles[selected].name}"
             }
@@ -108,32 +166,78 @@ private fun LabScreen() {
         onDispose { hotkeys.close() }
     }
 
-    LaunchedEffect(Unit) {
-        simulator.connect()
-    }
-
-    // Only the in-app simulator is used for automatic finite test runs.
-    fun runPreview() {
-        if (!armed || hardwareMode || runJob?.isActive == true) return
+    fun runMotionTest() {
+        if (!armed || !canArm || runJob != null) return
+        val runMode = mode
         val frozenProfile = profiles[selected]
-        runJob = scope.launch {
-            simulator.disconnect()
-            simulator.connect()
-            points.clear()
-            points.add(MotionPoint())
+        val transport: MotionTransport = when (runMode) {
+            MotionMode.Simulator -> SimulatorTransport()
+            MotionMode.Software -> WindowsMotionTransport()
+            MotionMode.Hardware -> serialTransport ?: return
+        }
+        val singleStep = runMode == MotionMode.Hardware
+        val steps = planMotionSteps(runMode, frozenProfile, xVariation, yVariation, intervalVariationMs)
+        runJob = scope.launch(start = CoroutineStart.LAZY) {
+            resetTrajectory()
+            plannedPoints = steps.runningFold(MotionPoint()) { position, step -> position.movedBy(step.delta) }
             status = "Test running"
             try {
-                repeat(TestRun.stepCount(frozenProfile.intervalMs)) {
-                    delay(frozenProfile.intervalMs.toLong())
-                    simulator.move(frozenProfile.step())
-                    points.add(simulator.position)
-                    lastCommand = MakcuProtocol.moveRequest(frozenProfile.step()).trim()
+                if (!singleStep) transport.connect()
+                suspend fun executeSteps() {
+                    if (runMode == MotionMode.Simulator) timelineSamples.add(TimelineSample(0, MotionPoint()))
+                    val started = TimeSource.Monotonic.markNow()
+                    for ((step, delayMs) in steps) {
+                        delay(delayMs.toLong())
+                        ensureActive()
+                        transport.move(step)
+                        val position = points.last().movedBy(step)
+                        points.add(position)
+                        if (runMode == MotionMode.Simulator) {
+                            timelineSamples.add(TimelineSample(started.elapsedNow().inWholeMilliseconds, position))
+                        }
+                        lastCommand = when (runMode) {
+                            MotionMode.Simulator -> "Virtual move (${step.x}, ${step.y}) after $delayMs ms"
+                            MotionMode.Software -> "SendInput (${step.x}, ${step.y})"
+                            MotionMode.Hardware -> MakcuProtocol.moveRequest(step).trim()
+                        }
+                    }
                 }
-                status = "Test finished"
+                if (transport is WindowsMotionTransport) {
+                    coroutineScope {
+                        val origin = transport.cursorPosition()
+                        timelineSamples.add(TimelineSample(0, MotionPoint()))
+                        val started = TimeSource.Monotonic.markNow()
+                        val sampler = launch {
+                            while (isActive) {
+                                delay(10)
+                                val cursor = transport.cursorPosition()
+                                val relative = MotionPoint(cursor.x - origin.x, cursor.y - origin.y)
+                                timelineSamples.add(TimelineSample(started.elapsedNow().inWholeMilliseconds, relative))
+                            }
+                        }
+                        try {
+                            executeSteps()
+                            // Keep sampling briefly after the final input event enters the Windows queue.
+                            delay(50)
+                        } finally {
+                            sampler.cancel()
+                        }
+                    }
+                } else {
+                    executeSteps()
+                }
+                status = if (singleStep) "Single movement acknowledged" else "Test finished"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                armed = false
+                status = e.message ?: "Movement failed"
             } finally {
+                if (runMode != MotionMode.Hardware) transport.disconnect()
                 runJob = null
             }
         }
+        runJob?.start()
     }
 
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -141,7 +245,7 @@ private fun LabScreen() {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.weight(1f)) {
                     Text("Mouse Control Lab", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold)
-                    Text("SIMULATOR-FIRST · v0.1.0", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("v0.1.0", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 OutlinedButton(onClick = { stop() }) { Text("Emergency stop") }
             }
@@ -150,19 +254,23 @@ private fun LabScreen() {
                     Card(colors = CardDefaults.cardColors(containerColor = Color.White)) {
                         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Text("Device", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                RadioButton(
-                                    selected = !hardwareMode, enabled = !serialBusy && !connected,
-                                    onClick = { hardwareMode = false; stop(); status = "Simulator ready" }
-                                )
-                                Text("Simulator")
-                            }
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                RadioButton(
-                                    selected = hardwareMode, enabled = !serialBusy && !connected,
-                                    onClick = { stop(); hardwareMode = true; status = "Hardware requires explicit connection" }
-                                )
-                                Text("MAKCU USB · experimental")
+                            for (option in MotionMode.entries) {
+                                val supported = option != MotionMode.Software || WindowsMotionTransport.isSupported
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    RadioButton(
+                                        selected = mode == option,
+                                        enabled = supported && !serialBusy && !connected,
+                                        onClick = {
+                                            if (mode != option) {
+                                                stop()
+                                                mode = option
+                                                resetTrajectory()
+                                                status = if (option == MotionMode.Hardware) "Connect to MAKCU to arm" else "${option.label} ready"
+                                            }
+                                        },
+                                    )
+                                    Text(if (supported) option.label else "Software (Windows only)")
+                                }
                             }
                             if (hardwareMode) {
                                 OutlinedTextField(port, { port = it }, label = { Text("COM port") }, singleLine = true, enabled = !connected && !serialBusy)
@@ -184,12 +292,13 @@ private fun LabScreen() {
                                     }
                                 ) { Text("List ports") }
                                 Button(
-                                    enabled = !serialBusy,
+                                    enabled = !serialBusy && runJob == null,
                                     onClick = {
                                         scope.launch {
                                             serialBusy = true
                                             try {
                                                 if (connected) {
+                                                    stop()
                                                     serialTransport?.disconnect()
                                                     serialTransport = null
                                                     connected = false
@@ -223,6 +332,11 @@ private fun LabScreen() {
                             SettingSlider("Horizontal X", profile.x, -50..50) { editProfile(profile.copy(x = it)) }
                             SettingSlider("Vertical Y", profile.y, -50..50) { editProfile(profile.copy(y = it)) }
                             SettingSlider("Interval (ms)", profile.intervalMs, 10..500) { editProfile(profile.copy(intervalMs = it)) }
+                            SettingSlider("X variation (±)", xVariation, 0..10) { xVariation = it }
+                            SettingSlider("Y variation (±)", yVariation, 0..10) { yVariation = it }
+                            SettingSlider("Interval variation (± ms)", intervalVariationMs, 0..100) {
+                                intervalVariationMs = it
+                            }
                             OutlinedButton(onClick = {
                                 scope.launch {
                                     try {
@@ -239,44 +353,40 @@ private fun LabScreen() {
                     Column(Modifier.fillMaxSize().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                             Column(Modifier.weight(1f)) {
-                                Text(if (hardwareMode) "Hardware bench" else "Motion preview", style = MaterialTheme.typography.titleLarge)
-                                Text(if (hardwareMode) "One explicit movement per click." else "Virtual cursor moves; the system cursor stays unchanged.", style = MaterialTheme.typography.bodySmall)
+                                Text(mode.label, style = MaterialTheme.typography.titleLarge)
+                                Text(mode.description, style = MaterialTheme.typography.bodySmall)
                             }
-                            if (!hardwareMode) Switch(checked = armed, onCheckedChange = {
-                                if (it) { armed = true; status = "Simulator armed" } else stop()
+                            Switch(checked = armed, enabled = armed || canArm && runJob == null, onCheckedChange = {
+                                if (it) arm() else stop()
                             })
                         }
-                        Trajectory(points.toList(), Modifier.weight(1f).fillMaxWidth())
+                        if (!hardwareMode) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FilterChip(!showTimeline, { showTimeline = false }, label = { Text("Path") })
+                                FilterChip(showTimeline, { showTimeline = true }, label = { Text("Timeline") })
+                            }
+                        }
+                        val chartModifier = Modifier.weight(1f).fillMaxWidth()
+                        if (!hardwareMode && showTimeline) {
+                            MotionTimeline(timelineSamples.toList(), sampledCursor = mode == MotionMode.Software, chartModifier)
+                        } else {
+                            Trajectory(points.toList(), plannedPoints, chartModifier)
+                            if (plannedPoints.isNotEmpty()) {
+                                Text("Light line: planned path · Dark line: completed steps", style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
                         val last = points.lastOrNull() ?: MotionPoint()
-                        Text("X: ${last.x}     Y: ${last.y}     Steps: ${(points.size - 1).coerceAtLeast(0)}", style = MaterialTheme.typography.titleMedium)
+                        val positionLabel = if (mode == MotionMode.Software) "Commanded" else "Position"
+                        Text("$positionLabel X: ${last.x}     Y: ${last.y}     Steps: ${(points.size - 1).coerceAtLeast(0)}", style = MaterialTheme.typography.titleMedium)
                         Text("Last command: $lastCommand", style = MaterialTheme.typography.bodySmall)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            if (!hardwareMode) {
-                                Button(enabled = armed && runJob?.isActive != true, onClick = { runPreview() }) { Text("Run 1-second test") }
-                                OutlinedButton(onClick = {
-                                    stop()
-                                    scope.launch {
-                                        simulator.disconnect()
-                                        simulator.connect()
-                                        points.clear(); points.add(MotionPoint())
-                                        lastCommand = "—"
-                                    }
-                                }) { Text("Reset") }
-                            } else {
-                                Button(enabled = connected && !serialBusy, onClick = {
-                                    scope.launch {
-                                        serialBusy = true
-                                        try {
-                                            // Explicit hardware bench action: no repeat or mouse trigger.
-                                            val delta = MotionDelta(profile.x.coerceIn(-10,10), profile.y.coerceIn(-10,10))
-                                            checkNotNull(serialTransport).move(delta)
-                                            lastCommand = MakcuProtocol.moveRequest(delta).trim()
-                                            status = "Single movement acknowledged"
-                                        } catch (e: Exception) { status = e.message ?: "Movement failed" }
-                                        finally { serialBusy = false }
-                                    }
-                                }) { Text("Send one test movement") }
+                            Button(enabled = armed && canArm && runJob == null, onClick = { runMotionTest() }) {
+                                Text(if (hardwareMode) "Send one test movement" else "Run 1-second test")
                             }
+                            OutlinedButton(onClick = {
+                                stop()
+                                resetTrajectory()
+                            }) { Text("Reset") }
                         }
                         HorizontalDivider()
                         Text("Ctrl+Alt+F8 toggle · F9/F10 adjust Y · F11 next · F12 stop", style = MaterialTheme.typography.bodySmall)
@@ -304,23 +414,39 @@ private fun SettingSlider(label: String, value: Int, range: IntRange, onChange: 
 }
 
 @Composable
-private fun Trajectory(points: List<MotionPoint>, modifier: Modifier) {
+private fun Trajectory(points: List<MotionPoint>, plannedPoints: List<MotionPoint>, modifier: Modifier) {
     Canvas(modifier.background(Color(0xFFF4F7F9), RoundedCornerShape(8.dp)).border(1.dp, Color(0xFFDCE4E9), RoundedCornerShape(8.dp))) {
-        val center = Offset(size.width / 2f, size.height / 2f)
-        val maxX = points.maxOfOrNull { abs(it.x) }?.coerceAtLeast(10) ?: 10
-        val maxY = points.maxOfOrNull { abs(it.y) }?.coerceAtLeast(10) ?: 10
-        val scale = minOf(size.width * 0.43f / maxX.toFloat(), size.height * 0.43f / maxY.toFloat())
+        val origin = MotionPoint()
+        val minX = plannedPoints.minOfOrNull { it.x } ?: 0L
+        val maxX = plannedPoints.maxOfOrNull { it.x } ?: 0L
+        val minY = plannedPoints.minOfOrNull { it.y } ?: 0L
+        val maxY = plannedPoints.maxOfOrNull { it.y } ?: 0L
+        val padding = 16.dp.toPx()
+        val scale = minOf(
+            (size.width - 2 * padding).coerceAtLeast(0f) / (maxX - minX).coerceAtLeast(1L).toFloat(),
+            (size.height - 2 * padding).coerceAtLeast(0f) / (maxY - minY).coerceAtLeast(1L).toFloat(),
+        )
+        val centerX = (minX + maxX) / 2f
+        val centerY = (minY + maxY) / 2f
+        fun project(point: MotionPoint) = Offset(
+            center.x + (point.x - centerX) * scale,
+            center.y + (point.y - centerY) * scale,
+        )
+        val start = project(origin)
         for (i in 1..9) {
             val x = size.width * i / 10f
             val y = size.height * i / 10f
             drawLine(Color(0xFFE2E9ED), Offset(x,0f), Offset(x,size.height))
             drawLine(Color(0xFFE2E9ED), Offset(0f,y), Offset(size.width,y))
         }
-        drawLine(Color(0xFFA8B5C0), Offset(center.x,0f), Offset(center.x,size.height))
-        drawLine(Color(0xFFA8B5C0), Offset(0f,center.y), Offset(size.width,center.y))
-        fun project(p: MotionPoint) = Offset(center.x + p.x.toFloat() * scale, center.y + p.y.toFloat() * scale)
+        drawLine(Color(0xFFA8B5C0), Offset(start.x, 0f), Offset(start.x, size.height))
+        drawLine(Color(0xFFA8B5C0), Offset(0f, start.y), Offset(size.width, start.y))
+        plannedPoints.zipWithNext().forEach { (a, b) ->
+            drawLine(Color(0xFF93A8BA), project(a), project(b), strokeWidth = 2.dp.toPx())
+        }
+        plannedPoints.lastOrNull()?.let { drawCircle(Color(0xFF93A8BA), radius = 4.dp.toPx(), center = project(it)) }
         points.zipWithNext().forEach { (a,b) -> drawLine(Color(0xFF246B60), project(a), project(b), strokeWidth = 2.dp.toPx()) }
-        drawCircle(Color(0xFF93A8BA), radius = 4.dp.toPx(), center = center)
+        drawCircle(Color(0xFF93A8BA), radius = 4.dp.toPx(), center = start)
         points.lastOrNull()?.let { drawCircle(Color(0xFF246B60), radius = 6.dp.toPx(), center = project(it)) }
     }
 }
